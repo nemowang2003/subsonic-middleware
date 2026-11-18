@@ -1,0 +1,107 @@
+import hashlib
+import os
+import unittest
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+from starlette.testclient import TestClient
+
+from subsonic_middleware.app import Settings, create_app
+from subsonic_middleware.storage import Store
+
+
+class AudioBytes(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b"abcd"
+
+
+class GatewayTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(
+            dir=os.environ.get("SUBSONIC_TEST_TMPDIR"),
+            prefix=f"subsonic-middleware-{date.today():%Y-%m-%d}-",
+        )
+        self.addCleanup(directory.cleanup)
+        self.settings = Settings(
+            "music", "secret", Path(directory.name) / "songs.sqlite3",
+            (("byfuns", "https://primary.test/"), ("gdstudio", "https://backup.test/")),
+            "https://catalog.test",
+            ("cdn.test",),
+        )
+        self.calls = []
+        self.client = self.enterContext(
+            TestClient(create_app(self.settings, transport=httpx.MockTransport(self.upstream)))
+        )
+
+    def upstream(self, request):
+        self.calls.append((request.url.host, request.url.path))
+        if request.url.host == "catalog.test":
+            song = {"id": 123, "name": "曲名", "ar": [{"name": "歌手"}], "dt": 60000}
+            other = dict(song, id=456, name="別の曲")
+            return httpx.Response(200, json={"code": 200, "result": {"songs": [song, other]},
+                                              "songs": [song, other]})
+        if request.url.host == "primary.test":
+            return httpx.Response(504)
+        if request.url.host == "backup.test":
+            return httpx.Response(200, json={"url": "https://cdn.test/song.mp3", "size": 8})
+        if request.headers.get("range") == "bytes=4-7":
+            return httpx.Response(
+                206, headers={"Content-Type": "audio/mpeg", "Content-Length": "4",
+                              "Content-Range": "bytes 4-7/8"}, stream=AudioBytes(),
+            )
+        return httpx.Response(200, headers={"Content-Type": "audio/mpeg"}, stream=AudioBytes())
+
+    def call(self, endpoint, **params):
+        return self.client.get(
+            f"/rest/{endpoint}.view", params={"u": "music", "p": "secret", "f": "json", **params},
+        ).json()["subsonic-response"]
+
+    def test_playlist_survives_reopen_and_preserves_order(self):
+        songs = self.call("search3", query="曲名")["searchResult3"]["song"]
+        self.assertEqual([song["id"] for song in songs], ["123", "456"])
+        response = self.client.post(
+            "/rest/createPlaylist", content="u=music&p=secret&f=json&name=Test&songId=123&songId=456&songId=123",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        ).json()["subsonic-response"]
+        playlist_id = response["playlist"]["id"]
+        self.assertEqual(self.call("updatePlaylist", playlistId=playlist_id, songIndexToRemove=1,
+                                   songIdToAdd=456, name="Renamed")["status"], "ok")
+        playlist = Store(self.settings.database).playlist(playlist_id)
+        self.assertEqual(playlist["name"], "Renamed")
+        self.assertEqual([entry["id"] for entry in playlist["entry"]], ["123", "123", "456"])
+        reorder = self.client.post(
+            "/rest/createPlaylist", content=f"u=music&p=secret&f=json&playlistId={playlist_id}&songId=456&songId=123",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        ).json()["subsonic-response"]
+        self.assertEqual([entry["id"] for entry in reorder["playlist"]["entry"]], ["456", "123"])
+        self.assertEqual(self.call("deletePlaylist", id=playlist_id)["status"], "ok")
+        self.assertEqual(self.call("getPlaylist", id=playlist_id)["error"]["code"], 70)
+
+    def test_fallback_range_and_download(self):
+        params = {"u": "music", "p": "secret", "id": "123"}
+        response = self.client.get("/rest/stream", params=params, headers={"Range": "bytes=4-7"})
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.headers["content-range"], "bytes 4-7/8")
+        self.assertEqual(response.headers["x-audio-source"], "gdstudio")
+        self.assertEqual(response.content, b"abcd")
+        self.assertIn(("primary.test", "/"), self.calls)
+        download = self.client.get("/rest/download", params=params)
+        self.assertEqual(download.content, b"abcd")
+        self.assertTrue(download.headers["content-disposition"].endswith(".mp3"))
+        self.assertEqual(self.calls.count(("primary.test", "/")), 1)
+
+    def test_token_authentication_and_xml(self):
+        token = hashlib.md5(b"secretsalt", usedforsecurity=False).hexdigest()
+        response = self.client.get("/rest/ping", params={"u": "music", "t": token, "s": "salt"})
+        self.assertIn('status="ok"', response.text)
+        self.assertEqual(self.call("ping", p="bad")["error"]["code"], 40)
+
+    def test_failed_download_is_not_saved_as_successful_audio(self):
+        self.client.app.state.audio.providers = (self.settings.providers[0],)
+        response = self.client.get("/rest/download", params={"u": "music", "p": "secret",
+                                                               "id": "123", "f": "json"})
+        self.assertEqual(response.status_code, 502)
+        self.assertTrue(response.headers["content-type"].startswith("text/xml"))
+        self.assertIn('status="failed"', response.text)

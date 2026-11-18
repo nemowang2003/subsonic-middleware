@@ -1,0 +1,41 @@
+# 网易云 Subsonic 服务
+
+在电脑上运行本服务，再从 Tempus 连接。可以搜索网易云歌曲、串流和下载，并在电脑上保存和编辑歌单。电脑保存 SQLite 歌单和曲目信息，手机负责保存离线音频。部署只需这一个服务。
+
+## 启动
+
+在项目目录中运行以下命令。把 `--host` 设为手机能访问的监听地址。
+
+```bash
+read -rsp 'Subsonic password: ' SUBSONIC_PASSWORD
+printf '\n'
+export SUBSONIC_PASSWORD
+uv run --locked subsonic-middleware --host 0.0.0.0 --port 4533
+```
+
+在 Tempus 添加一个 Subsonic 服务器。服务器地址填电脑上可访问的 URL，例如 `http://192.168.1.10:4533`。默认用户名是 `music`，密码是启动时输入的密码。Tempus 会自行添加 `/rest`。公网访问建议由 HTTPS 反向代理提供。
+
+| 环境变量 | 用途 | 默认值 |
+| --- | --- | --- |
+| `SUBSONIC_PASSWORD` | 服务登录密码 | 必填 |
+| `SUBSONIC_USERNAME` | 服务登录用户名 | `music` |
+| `SUBSONIC_DATABASE` | SQLite 文件路径 | `subsonic.sqlite3` |
+| `SUBSONIC_SOURCES` | 按优先顺序排列的解析源 | `byfuns,gdstudio` |
+| `SUBSONIC_BYFUNS_URL` | Byfuns 解析接口 | `https://api.byfuns.top/1/` |
+| `SUBSONIC_GDSTUDIO_URL` | GD 音乐台解析接口 | `https://music-api.gdstudio.xyz/api.php` |
+
+## 音源切换
+
+服务按网易云歌曲 ID 查找音频，两家解析器都请求标准音质。解析超时、返回试听标记、媒体请求失败或返回明显偏小的音频时，服务会尝试下一个来源。成功响应通过 `X-Audio-Source` 标注所用解析源。两家返回的音频都可以来自同一个网易云 CDN。
+
+服务通过 Range 支持拖动进度。它会短期记住某首歌选用的媒体地址，优先复用同一音频。如果已选地址在续传时失效，从头重试会重新选择来源。歌单只保存稳定歌曲 ID，重启后的播放会重新解析。
+
+[Byfuns 接口](https://www.byfuns.top/zh-cn/APIdoc/1/) · [GD 音乐台](https://music.gdstudio.xyz/) · [Subsonic 接口](https://opensubsonic.github.io/docs/)
+
+## 验证
+
+```bash
+uv run --locked python -m unittest discover -s tests -v
+```
+
+可以在 Tempus 搜索「さらってほしいの」，选择ヒトリエ原版，拖动进度并加入歌单。重启服务后重新打开歌单，再下载歌曲并开启飞行模式验证离线播放。
