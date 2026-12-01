@@ -17,12 +17,17 @@ uv run --locked subsonic-middleware --host 0.0.0.0 --port 4533
 
 | 环境变量 | 用途 | 默认值 |
 | --- | --- | --- |
-| `SUBSONIC_PASSWORD` | 服务登录密码 | 必填 |
+| `SUBSONIC_AUTH` | 设为 `disabled` 可关闭应用内认证 | `required` |
+| `SUBSONIC_PASSWORD` | 服务登录密码 | 启用认证时必填 |
 | `SUBSONIC_USERNAME` | 服务登录用户名 | `music` |
 | `SUBSONIC_DATABASE` | SQLite 文件路径 | `subsonic.sqlite3` |
 | `SUBSONIC_SOURCES` | 按优先顺序排列的解析源 | `byfuns,gdstudio` |
 | `SUBSONIC_BYFUNS_URL` | Byfuns 解析接口 | `https://api.byfuns.top/1/` |
 | `SUBSONIC_GDSTUDIO_URL` | GD 音乐台解析接口 | `https://music-api.gdstudio.xyz/api.php` |
+
+如果已经用 Tailscale 等方式限制入口访问，可以设置 `SUBSONIC_AUTH=disabled`。
+所有能访问入口的客户端都可以读写同一份歌单。Tempus 的表单仍需填写用户名 `music`
+和任意非空占位密码。
 
 ## 音源切换
 

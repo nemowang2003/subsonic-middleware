@@ -39,11 +39,15 @@ class Settings:
     providers: tuple[tuple[str, str], ...] = tuple(RESOLVERS.items())
     catalog_url: str = NETEASE
     media_domains: tuple[str, ...] = MEDIA_DOMAINS
+    auth_required: bool = True
 
     @classmethod
     def from_env(cls):
-        password = os.environ.get("SUBSONIC_PASSWORD")
-        if not password:
+        auth_mode = os.getenv("SUBSONIC_AUTH", "required")
+        if auth_mode not in ("required", "disabled"):
+            raise ValueError("SUBSONIC_AUTH must be required or disabled")
+        password = os.getenv("SUBSONIC_PASSWORD", "")
+        if auth_mode == "required" and not password:
             raise ValueError("Set SUBSONIC_PASSWORD before starting the server")
         order = [name.strip() for name in os.getenv("SUBSONIC_SOURCES", "byfuns,gdstudio").split(",")]
         if any(name not in RESOLVERS for name in order) or len(order) != len(set(order)):
@@ -60,6 +64,7 @@ class Settings:
             password,
             Path(os.getenv("SUBSONIC_DATABASE", "subsonic.sqlite3")),
             tuple(providers),
+            auth_required=auth_mode == "required",
         )
 
 
@@ -70,6 +75,8 @@ class SubsonicError(Exception):
 
 
 def authorized(params, settings):
+    if not settings.auth_required:
+        return True
     username = params.get("u", "")
     if not hmac.compare_digest(username.encode(), settings.username.encode()):
         return False

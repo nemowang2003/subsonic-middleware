@@ -1,9 +1,11 @@
 import hashlib
 import os
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
@@ -97,6 +99,25 @@ class GatewayTest(unittest.TestCase):
         response = self.client.get("/rest/ping", params={"u": "music", "t": token, "s": "salt"})
         self.assertIn('status="ok"', response.text)
         self.assertEqual(self.call("ping", p="bad")["error"]["code"], 40)
+        anonymous = self.client.get("/rest/ping", params={"f": "json"}).json()
+        self.assertEqual(anonymous["subsonic-response"]["error"]["code"], 40)
+
+    def test_explicitly_disabled_auth_accepts_anonymous_requests(self):
+        with patch.dict(os.environ, {"SUBSONIC_AUTH": "disabled"}, clear=True):
+            settings = replace(Settings.from_env(), database=self.settings.database)
+        with TestClient(create_app(settings)) as client:
+            response = client.get("/rest/ping.view", params={"f": "json"})
+            self.assertEqual(response.json()["subsonic-response"]["status"], "ok")
+            playlist = client.post("/rest/createPlaylist", data={"name": "Test", "f": "json"})
+            self.assertEqual(playlist.json()["subsonic-response"]["playlist"]["owner"], "music")
+
+    def test_auth_configuration_fails_closed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "SUBSONIC_PASSWORD"):
+                Settings.from_env()
+        with patch.dict(os.environ, {"SUBSONIC_AUTH": "typo"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "SUBSONIC_AUTH"):
+                Settings.from_env()
 
     def test_failed_download_is_not_saved_as_successful_audio(self):
         self.client.app.state.audio.providers = (self.settings.providers[0],)
