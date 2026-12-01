@@ -21,6 +21,7 @@ uv run --locked subsonic-middleware --host 0.0.0.0 --port 4533
 | `SUBSONIC_PASSWORD` | 服务登录密码 | 启用认证时必填 |
 | `SUBSONIC_USERNAME` | 服务登录用户名 | `music` |
 | `SUBSONIC_DATABASE` | SQLite 文件路径 | `subsonic.sqlite3` |
+| `SUBSONIC_MEDIA_MODE` | 音频由服务代理或重定向到 CDN，可设为 `proxy` 或 `redirect` | `proxy` |
 | `SUBSONIC_SOURCES` | 按优先顺序排列的解析源 | `byfuns,gdstudio` |
 | `SUBSONIC_BYFUNS_URL` | Byfuns 解析接口 | `https://api.byfuns.top/1/` |
 | `SUBSONIC_GDSTUDIO_URL` | GD 音乐台解析接口 | `https://music-api.gdstudio.xyz/api.php` |
@@ -34,6 +35,8 @@ uv run --locked subsonic-middleware --host 0.0.0.0 --port 4533
 服务按网易云歌曲 ID 查找音频，两家解析器都请求标准音质。解析超时、返回试听标记、媒体请求失败或返回明显偏小的音频时，服务会尝试下一个来源。成功响应通过 `X-Audio-Source` 标注所用解析源。两家返回的音频都可以来自同一个网易云 CDN。
 
 服务通过 Range 支持拖动进度。它会短期记住某首歌选用的媒体地址，优先复用同一音频。如果已选地址在续传时失效，从头重试会重新选择来源。歌单只保存稳定歌曲 ID，重启后的播放会重新解析。
+
+设为 `SUBSONIC_MEDIA_MODE=redirect` 后，服务验证音源并返回临时 HTTPS 跳转，手机直接从 CDN 播放和下载。Tempus 需要能够访问该 CDN。如果手机端到 CDN 的连接有问题，可以改回 `proxy`。
 
 [Byfuns 接口](https://www.byfuns.top/zh-cn/APIdoc/1/) · [GD 音乐台](https://music.gdstudio.xyz/) · [Subsonic 接口](https://opensubsonic.github.io/docs/)
 

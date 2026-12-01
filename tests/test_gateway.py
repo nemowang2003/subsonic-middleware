@@ -48,10 +48,13 @@ class GatewayTest(unittest.TestCase):
             return httpx.Response(504)
         if request.url.host == "backup.test":
             return httpx.Response(200, json={"url": "https://cdn.test/song.mp3", "size": 8})
-        if request.headers.get("range") == "bytes=4-7":
+        if request.headers.get("range") in ("bytes=0-0", "bytes=4-7"):
+            first_byte = request.headers["range"] == "bytes=0-0"
+            length = "1" if first_byte else "4"
+            content_range = "bytes 0-0/8" if first_byte else "bytes 4-7/8"
             return httpx.Response(
-                206, headers={"Content-Type": "audio/mpeg", "Content-Length": "4",
-                              "Content-Range": "bytes 4-7/8"}, stream=AudioBytes(),
+                206, headers={"Content-Type": "audio/mpeg", "Content-Length": length,
+                              "Content-Range": content_range}, stream=AudioBytes(),
             )
         return httpx.Response(200, headers={"Content-Type": "audio/mpeg"}, stream=AudioBytes())
 
@@ -101,6 +104,21 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.call("ping", p="bad")["error"]["code"], 40)
         anonymous = self.client.get("/rest/ping", params={"f": "json"}).json()
         self.assertEqual(anonymous["subsonic-response"]["error"]["code"], 40)
+
+    def test_redirect_keeps_fallback_and_does_not_redirect_post_bodies(self):
+        settings = replace(self.settings, media_mode="redirect")
+        with TestClient(create_app(settings, transport=httpx.MockTransport(self.upstream)),
+                        follow_redirects=False) as client:
+            stream = client.get("/rest/stream", params={"u": "music", "p": "secret", "id": "123"},
+                                headers={"Range": "bytes=4-7"})
+            self.assertEqual(stream.status_code, 307)
+            self.assertEqual(stream.headers["location"], "https://cdn.test/song.mp3")
+            self.assertEqual(stream.headers["x-audio-source"], "gdstudio")
+            self.assertEqual(stream.content, b"")
+            self.assertIn(("primary.test", "/"), self.calls)
+            download = client.post("/rest/download", data={"u": "music", "p": "secret", "id": "123"})
+            self.assertEqual(download.status_code, 303)
+            self.assertEqual(download.headers["location"], stream.headers["location"])
 
     def test_explicitly_disabled_auth_accepts_anonymous_requests(self):
         with patch.dict(os.environ, {"SUBSONIC_AUTH": "disabled"}, clear=True):

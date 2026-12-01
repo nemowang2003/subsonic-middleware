@@ -17,7 +17,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.datastructures import FormData
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .storage import Store
@@ -40,6 +40,7 @@ class Settings:
     catalog_url: str = NETEASE
     media_domains: tuple[str, ...] = MEDIA_DOMAINS
     auth_required: bool = True
+    media_mode: str = "proxy"
 
     @classmethod
     def from_env(cls):
@@ -49,6 +50,9 @@ class Settings:
         password = os.getenv("SUBSONIC_PASSWORD", "")
         if auth_mode == "required" and not password:
             raise ValueError("Set SUBSONIC_PASSWORD before starting the server")
+        media_mode = os.getenv("SUBSONIC_MEDIA_MODE", "proxy")
+        if media_mode not in ("proxy", "redirect"):
+            raise ValueError("SUBSONIC_MEDIA_MODE must be proxy or redirect")
         order = [name.strip() for name in os.getenv("SUBSONIC_SOURCES", "byfuns,gdstudio").split(",")]
         if any(name not in RESOLVERS for name in order) or len(order) != len(set(order)):
             raise ValueError("SUBSONIC_SOURCES must list distinct resolvers: byfuns,gdstudio")
@@ -65,6 +69,7 @@ class Settings:
             Path(os.getenv("SUBSONIC_DATABASE", "subsonic.sqlite3")),
             tuple(providers),
             auth_required=auth_mode == "required",
+            media_mode=media_mode,
         )
 
 
@@ -276,8 +281,19 @@ def create_app(settings, *, transport=None):
                 headers["Range"] = byte_range
                 if request.headers.get("if-range"):
                     headers["If-Range"] = request.headers["if-range"]
+            redirect = settings.media_mode == "redirect"
+            if redirect and not byte_range:
+                headers["Range"] = "bytes=0-0"
             provider, response = await audio.fetch(song, headers)
             extra = {"X-Audio-Source": provider}
+            if redirect and response.status_code != 416:
+                location = str(response.request.url)
+                await response.aclose()
+                return RedirectResponse(
+                    location,
+                    status_code=303 if request.method == "POST" else 307,
+                    headers=extra | {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                )
             if method == "download" and response.status_code in (200, 206):
                 mime = response.headers["content-type"].split(";", 1)[0].lower()
                 extension = {"audio/mpeg": ".mp3", "audio/flac": ".flac", "application/flac": ".flac",
