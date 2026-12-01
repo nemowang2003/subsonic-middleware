@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs
+from xml.etree import ElementTree
 
 import httpx
 from starlette.testclient import TestClient
@@ -47,6 +48,15 @@ class GatewayTest(unittest.TestCase):
             song = {"id": 123, "name": "曲名", "ar": [artist], "al": album, "dt": 60000}
             other = dict(song, id=456, name="別の曲")
             params = parse_qs(request.content.decode())
+            if request.url.path == "/api/song/lyric":
+                self.assertEqual(params["lv"], ["-1"])
+                lyrics = {
+                    "123": {"lrc": {"lyric": "\ufeff[ar:歌手]\n[offset:-15]\n[00:03.012]次の行\n"
+                                             "[00:01.02][00:05]最初の & 行\n[00:04.1]"}},
+                    "456": {"lrc": {"lyric": "[ti:曲名]\n時刻のない行\n二行目"}},
+                    "789": {"nolyric": True},
+                }[params["id"][0]]
+                return httpx.Response(200, json={"code": 200, **lyrics})
             if request.url.path == "/api/search/get":
                 kind = params["type"][0]
                 result = {
@@ -144,6 +154,32 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.call("ping", p="bad")["error"]["code"], 40)
         anonymous = self.client.get("/rest/ping", params={"f": "json"}).json()
         self.assertEqual(anonymous["subsonic-response"]["error"]["code"], 40)
+
+    def test_synchronized_lyrics_are_discoverable_and_encode_in_json_and_xml(self):
+        self.assertIs(self.call("ping")["openSubsonic"], True)
+        self.assertIn({"name": "songLyrics", "versions": [1]},
+                      self.call("getOpenSubsonicExtensions")["openSubsonicExtensions"])
+        lyrics = self.call("getLyricsBySongId", id="123")["lyricsList"]["structuredLyrics"]
+        self.assertEqual(lyrics, [{"lang": "und", "offset": -15, "synced": True, "line": [
+            {"start": 1020, "value": "最初の & 行"},
+            {"start": 3012, "value": "次の行"},
+            {"start": 4100, "value": ""},
+            {"start": 5000, "value": "最初の & 行"},
+        ]}])
+        xml = self.client.get("/rest/getLyricsBySongId", params={"u": "music", "p": "secret", "id": "123"})
+        root = ElementTree.fromstring(xml.content)
+        line = root.find(".//{*}line")
+        self.assertEqual(line.attrib, {"start": "1020"})
+        self.assertEqual(line.text, "最初の & 行")
+        self.assertEqual(self.calls, [("catalog.test", "/api/song/lyric")] * 2)
+
+    def test_plain_and_missing_lyrics(self):
+        plain = self.call("getLyricsBySongId", id="456")["lyricsList"]["structuredLyrics"]
+        self.assertEqual(plain, [{"lang": "und", "synced": False, "line": [
+            {"value": "時刻のない行"}, {"value": "二行目"},
+        ]}])
+        self.assertEqual(self.call("getLyricsBySongId", id="789")["lyricsList"], {"structuredLyrics": []})
+        self.assertEqual(self.call("getLyricsBySongId", id="album-123")["error"]["code"], 10)
 
     def test_redirect_keeps_fallback_and_does_not_redirect_post_bodies(self):
         settings = replace(self.settings, media_mode="redirect")

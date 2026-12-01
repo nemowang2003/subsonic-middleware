@@ -138,6 +138,17 @@ class Catalog:
                 return normalize_song(song)
         return None
 
+    async def lyrics(self, song_id):
+        payload = await self._request(
+            "/api/song/lyric", {"id": song_id, "lv": -1}, allow_missing=True,
+        )
+        if not payload or payload.get("nolyric") or payload.get("uncollected"):
+            return ""
+        lrc = payload.get("lrc")
+        if isinstance(lrc, dict) and isinstance(lrc.get("lyric"), str):
+            return lrc["lyric"]
+        return ""
+
     async def album(self, album_id):
         payload = await self._request(f"/api/v1/album/{album_id}", {}, allow_missing=True)
         if not payload or not payload.get("album"):

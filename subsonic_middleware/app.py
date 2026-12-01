@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from .lyrics import structured_lyrics
 from .storage import Store
 from .upstream import MEDIA_DOMAINS, NETEASE, RANGE, RESOLVERS, Audio, Catalog, UpstreamError
 
@@ -113,6 +114,8 @@ def xml_fields(parent, fields):
                     xml_fields(child, entry)
                 else:
                     child.text = str(entry)
+        elif key == "value" and parent.tag == "line":
+            parent.text = value
         elif value is not None:
             parent.set(key, str(value).lower() if isinstance(value, bool) else str(value))
 
@@ -123,6 +126,7 @@ def reply(params, payload=None, error=None, *, media_error=False):
         "version": "1.16.1",
         "type": "subsonic-middleware",
         "serverVersion": SERVER_VERSION,
+        "openSubsonic": True,
     }
     if error:
         body["error"] = {"code": error.code, "message": error.message}
@@ -301,6 +305,9 @@ def create_app(settings, *, transport=None):
             return await playlist_action(method, params, catalog)
         if method == "getSong":
             return {"song": public_metadata(await track(catalog, track_id(params.get("id"))))}
+        if method == "getLyricsBySongId":
+            lrc = await catalog.lyrics(track_id(params.get("id")))
+            return {"lyricsList": {"structuredLyrics": structured_lyrics(lrc)}}
         if method == "getAlbum":
             album, songs = await catalog_item(catalog, params.get("id"), kind="album")
             store.save_tracks(songs)
@@ -357,7 +364,7 @@ def create_app(settings, *, transport=None):
                 raise SubsonicError(50, "User access denied")
             return {"user": {"username": username, "streamRole": True, "downloadRole": True, "playlistRole": True}}
         if method == "getOpenSubsonicExtensions":
-            return {"openSubsonicExtensions": []}
+            return {"openSubsonicExtensions": [{"name": "songLyrics", "versions": [1]}]}
         if method == "getMusicFolders":
             return {"musicFolders": {"musicFolder": []}}
         if method in ("getArtists", "getIndexes", "getAlbumList", "getAlbumList2", "getRandomSongs", "getStarred", "getStarred2"):
