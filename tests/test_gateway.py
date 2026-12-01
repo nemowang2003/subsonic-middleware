@@ -163,7 +163,7 @@ class GatewayTest(unittest.TestCase):
     def test_explicitly_disabled_auth_accepts_anonymous_requests(self):
         with patch.dict(os.environ, {"SUBSONIC_AUTH": "disabled"}, clear=True):
             settings = replace(Settings.from_env(), database=self.settings.database)
-        with TestClient(create_app(settings)) as client:
+        with TestClient(create_app(settings, transport=httpx.MockTransport(self.upstream))) as client:
             response = client.get("/rest/ping.view", params={"f": "json"})
             self.assertEqual(response.json()["subsonic-response"]["status"], "ok")
             playlist = client.post("/rest/createPlaylist", data={"name": "Test", "f": "json"})
