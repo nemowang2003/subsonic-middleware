@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 import httpx
 from starlette.testclient import TestClient
@@ -40,14 +41,35 @@ class GatewayTest(unittest.TestCase):
     def upstream(self, request):
         self.calls.append((request.url.host, request.url.path))
         if request.url.host == "catalog.test":
-            song = {"id": 123, "name": "曲名", "ar": [{"name": "歌手"}], "dt": 60000}
+            artist = {"id": 789, "name": "歌手", "albumSize": 2, "picUrl": "https://cdn.test/artist.jpg"}
+            album = {"id": 123, "name": "専輯", "artists": [artist], "size": 2,
+                     "publishTime": 1577836800000, "picUrl": "https://cdn.test/album.jpg"}
+            song = {"id": 123, "name": "曲名", "ar": [artist], "al": album, "dt": 60000}
             other = dict(song, id=456, name="別の曲")
-            return httpx.Response(200, json={"code": 200, "result": {"songs": [song, other]},
-                                              "songs": [song, other]})
+            params = parse_qs(request.content.decode())
+            if request.url.path == "/api/search/get":
+                kind = params["type"][0]
+                result = {
+                    "1": {"songs": [song, other]},
+                    "10": {"albums": [album]},
+                    "100": {"artists": [artist]},
+                }[kind]
+                if kind == "10":
+                    self.assertEqual(params["offset"], ["2"])
+                return httpx.Response(200, json={"code": 200, "result": result})
+            if request.url.path == "/api/v1/album/123":
+                return httpx.Response(200, json={"code": 200, "album": album, "songs": [song, other]})
+            if request.url.path == "/api/artist/albums/789":
+                offset = int(params["offset"][0])
+                albums = [album] if offset == 0 else [dict(album, id=456)]
+                return httpx.Response(200, json={"code": 200, "artist": artist, "hotAlbums": albums, "more": offset == 0})
+            return httpx.Response(200, json={"code": 200, "songs": [song, other]})
         if request.url.host == "primary.test":
             return httpx.Response(504)
         if request.url.host == "backup.test":
             return httpx.Response(200, json={"url": "https://cdn.test/song.mp3", "size": 8})
+        if request.url.path.endswith(".jpg"):
+            return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, stream=AudioBytes())
         if request.headers.get("range") in ("bytes=0-0", "bytes=4-7"):
             first_byte = request.headers["range"] == "bytes=0-0"
             length = "1" if first_byte else "4"
@@ -64,7 +86,7 @@ class GatewayTest(unittest.TestCase):
         ).json()["subsonic-response"]
 
     def test_playlist_survives_reopen_and_preserves_order(self):
-        songs = self.call("search3", query="曲名")["searchResult3"]["song"]
+        songs = self.call("search3", query="曲名", albumCount=0, artistCount=0)["searchResult3"]["song"]
         self.assertEqual([song["id"] for song in songs], ["123", "456"])
         response = self.client.post(
             "/rest/createPlaylist", content="u=music&p=secret&f=json&name=Test&songId=123&songId=456&songId=123",
@@ -83,6 +105,24 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in reorder["playlist"]["entry"]], ["456", "123"])
         self.assertEqual(self.call("deletePlaylist", id=playlist_id)["status"], "ok")
         self.assertEqual(self.call("getPlaylist", id=playlist_id)["error"]["code"], 70)
+
+    def test_catalog_search_links_to_album_tracks_artist_albums_and_covers(self):
+        result = self.call("search3", query="歌手", albumOffset=2)["searchResult3"]
+        album_id = result["album"][0]["id"]
+        artist_id = result["artist"][0]["id"]
+        self.assertEqual(album_id, "album-123")
+        self.assertEqual(artist_id, "artist-789")
+        self.assertEqual(result["song"][0]["albumId"], album_id)
+        self.assertEqual(result["song"][0]["artistId"], artist_id)
+        self.assertNotIn("coverUrl", result["album"][0])
+        album = self.call("getAlbum", id=album_id)["album"]
+        self.assertEqual([song["id"] for song in album["song"]], ["123", "456"])
+        self.assertEqual(album["duration"], 120)
+        artist = self.call("getArtist", id=artist_id)["artist"]
+        self.assertEqual([item["id"] for item in artist["album"]], [album_id, "album-456"])
+        for cover in (album["coverArt"], artist["coverArt"]):
+            response = self.client.get("/rest/getCoverArt", params={"u": "music", "p": "secret", "id": cover})
+            self.assertEqual(response.headers["content-type"], "image/jpeg")
 
     def test_fallback_range_and_download(self):
         params = {"u": "music", "p": "secret", "id": "123"}

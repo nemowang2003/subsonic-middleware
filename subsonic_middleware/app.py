@@ -1,6 +1,7 @@
 """Single-user Subsonic gateway with on-demand metadata and audio."""
 
 import argparse
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -25,6 +26,7 @@ from .upstream import MEDIA_DOMAINS, NETEASE, RANGE, RESOLVERS, Audio, Catalog, 
 
 logger = logging.getLogger(__name__)
 ID = re.compile(r"[1-9][0-9]{0,18}")
+CATALOG_ID = re.compile(r"(album|artist)-([1-9][0-9]{0,18})")
 SERVER_VERSION = "0.1.0"
 MEDIA_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified")
 MEDIA_METHODS = {"stream", "download", "getCoverArt"}
@@ -151,15 +153,15 @@ def bounded_int(value, default, maximum):
     return min(int(value), maximum)
 
 
-def public_track(track):
-    return {key: value for key, value in track.items() if key != "coverUrl"}
+def public_metadata(item):
+    return {key: value for key, value in item.items() if key != "coverUrl"}
 
 
 def public_playlist(playlist, username, include_entries=False):
     result = {key: value for key, value in playlist.items() if key != "entry"}
     result["owner"] = username
     if include_entries:
-        result["entry"] = [public_track(track) for track in playlist.get("entry", [])]
+        result["entry"] = [public_metadata(track) for track in playlist.get("entry", [])]
     return result
 
 
@@ -207,14 +209,47 @@ def create_app(settings, *, transport=None):
         query = params.get("query", "").strip()
         if len(query) > 200:
             raise ValueError("Search query is too long")
-        count = bounded_int(params.get("songCount"), 20, 100)
-        offset = bounded_int(params.get("songOffset"), 0, 10000)
+        results = {"song": [], "album": [], "artist": []}
         if query:
-            results = await catalog.search(query, offset, count)
-            store.save_tracks(results)
+            kinds = tuple(results) if response_key == "searchResult3" else ("song",)
+            requests = {}
+            for kind in kinds:
+                count = bounded_int(params.get(f"{kind}Count"), 20, 100)
+                offset = bounded_int(params.get(f"{kind}Offset"), 0, 10000)
+                if count:
+                    requests[kind] = (offset, count)
+            responses = await asyncio.gather(
+                *(catalog.search(query, offset, count, kind) for kind, (offset, count) in requests.items()),
+                return_exceptions=True,
+            )
+            errors = []
+            for kind, response in zip(requests, responses, strict=True):
+                if isinstance(response, UpstreamError):
+                    errors.append(response)
+                elif isinstance(response, BaseException):
+                    raise response
+                else:
+                    results[kind] = response
+            if errors and len(errors) == len(requests):
+                raise errors[0]
+            store.save_tracks(results["song"])
         else:
-            results = store.list_tracks(offset, count)
-        return {response_key: {"song": [public_track(row) for row in results], "artist": [], "album": []}}
+            count = bounded_int(params.get("songCount"), 20, 100)
+            offset = bounded_int(params.get("songOffset"), 0, 10000)
+            results["song"] = store.list_tracks(offset, count)
+        return {response_key: {kind: [public_metadata(row) for row in rows] for kind, rows in results.items()}}
+
+    async def catalog_item(catalog, item_id, *, kind=None, cover_only=False):
+        match = CATALOG_ID.fullmatch(item_id or "")
+        if not match or (kind is not None and kind != match[1]):
+            raise SubsonicError(10, "A valid album or artist ID is required")
+        result = await (
+            catalog.album(match[2]) if match[1] == "album"
+            else catalog.artist(match[2], include_albums=not cover_only)
+        )
+        if result is None:
+            raise SubsonicError(70, "Album or artist not found")
+        return result
 
     async def playlist_action(method, params, catalog):
         if method == "getPlaylists":
@@ -265,12 +300,27 @@ def create_app(settings, *, transport=None):
         if method in ("getPlaylists", "getPlaylist", "createPlaylist", "updatePlaylist", "deletePlaylist"):
             return await playlist_action(method, params, catalog)
         if method == "getSong":
-            return {"song": public_track(await track(catalog, track_id(params.get("id"))))}
+            return {"song": public_metadata(await track(catalog, track_id(params.get("id"))))}
+        if method == "getAlbum":
+            album, songs = await catalog_item(catalog, params.get("id"), kind="album")
+            store.save_tracks(songs)
+            return {"album": public_metadata(album) | {"song": [public_metadata(song) for song in songs]}}
+        if method == "getArtist":
+            artist, albums = await catalog_item(catalog, params.get("id"), kind="artist")
+            return {"artist": public_metadata(artist) | {"album": [public_metadata(album) for album in albums]}}
         if method == "getCoverArt":
-            song = await track(catalog, track_id(params.get("id")), cover=True)
-            if not song.get("coverUrl"):
+            item_id = params.get("id", "")
+            if CATALOG_ID.fullmatch(item_id):
+                cover_url = catalog.covers.get(item_id)
+                if not cover_url:
+                    item, _ = await catalog_item(catalog, item_id, cover_only=True)
+                    cover_url = item.get("coverUrl")
+            else:
+                item = await track(catalog, track_id(item_id), cover=True)
+                cover_url = item.get("coverUrl")
+            if not cover_url:
                 raise SubsonicError(70, "Cover art not found")
-            return media_response(await audio.cover(song["coverUrl"]))
+            return media_response(await audio.cover(cover_url))
         if method in ("stream", "download"):
             song = await track(catalog, track_id(params.get("id")))
             headers = {}
